@@ -543,6 +543,349 @@ def release_status(release_id: int):
                 click.echo(f"      {evt['description']}")
 
 
+@release.command('export')
+@click.argument('release_id', type=int)
+@click.option('--format', 'export_format', type=click.Choice(['json', 'md', 'markdown']),
+              default='json', help='导出格式：json 或 markdown')
+@click.option('--output', '-o', default=None, help='输出文件路径（默认保存到 reports/ 目录）')
+@click.option('--operator', default='admin', help='操作人')
+def export_release(release_id: int, export_format: str, output: str, operator: str):
+    """导出发布全链路信息（监管追溯用）"""
+    click.echo(f"📤 导出发布信息: release_id={release_id}, 格式={export_format}")
+
+    db = get_session()
+    try:
+        release = db.query(ReleaseRequest).filter(ReleaseRequest.id == release_id).first()
+        if not release:
+            click.echo(f"❌ 发布申请 {release_id} 不存在")
+            return
+
+        from models import ApprovalRecord, GrayReleaseStep, MonitorRecord, RollbackRecord, PreCheckItem
+
+        export_data = {
+            'export_info': {
+                'export_time': datetime.now().isoformat(),
+                'exported_by': operator,
+                'release_id': release_id,
+                'request_id': release.request_id
+            },
+            'basic_info': {
+                'id': release.id,
+                'request_id': release.request_id,
+                'version': release.version,
+                'previous_version': release.previous_version,
+                'current_running_version': release.current_running_version,
+                'title': release.title,
+                'description': release.description,
+                'risk_level': release.risk_level,
+                'status': release.status,
+                'submitter': release.submitter,
+                'submit_time': release.submit_time.isoformat() if release.submit_time else None,
+                'plan_release_time': release.plan_release_time.isoformat() if release.plan_release_time else None,
+                'actual_release_start_time': release.actual_release_start_time.isoformat() if release.actual_release_start_time else None,
+                'actual_release_end_time': release.actual_release_end_time.isoformat() if release.actual_release_end_time else None,
+                'departments': release.departments,
+                'trade_types': release.trade_types
+            }
+        }
+
+        pre_checks = db.query(PreCheckItem).filter(PreCheckItem.release_id == release_id).order_by(PreCheckItem.id).all()
+        export_data['pre_checks'] = [
+            {
+                'check_type': p.check_type,
+                'check_name': p.check_name,
+                'check_value': p.check_value,
+                'threshold': p.threshold,
+                'passed': p.passed,
+                'details': p.details,
+                'check_time': p.check_time.isoformat() if p.check_time else None
+            }
+            for p in pre_checks
+        ]
+
+        approvals = db.query(ApprovalRecord).filter(ApprovalRecord.release_id == release_id).order_by(ApprovalRecord.step_number).all()
+        export_data['approvals'] = [
+            {
+                'step_number': a.step_number,
+                'role': a.role,
+                'approver': a.approver,
+                'status': a.status,
+                'comment': a.comment,
+                'approval_time': a.approval_time.isoformat() if a.approval_time else None
+            }
+            for a in approvals
+        ]
+
+        gray_steps = db.query(GrayReleaseStep).filter(GrayReleaseStep.release_id == release_id).order_by(GrayReleaseStep.step_number).all()
+        export_data['gray_release_steps'] = [
+            {
+                'step_number': g.step_number,
+                'percentage': g.percentage,
+                'departments': g.departments,
+                'failed_departments': g.failed_departments,
+                'status': g.status,
+                'start_time': g.start_time.isoformat() if g.start_time else None,
+                'end_time': g.end_time.isoformat() if g.end_time else None,
+                'monitor_result': g.monitor_result
+            }
+            for g in gray_steps
+        ]
+
+        monitor_records = db.query(MonitorRecord).filter(MonitorRecord.release_id == release_id).order_by(MonitorRecord.monitor_time.desc()).limit(100).all()
+        monitor_records.reverse()
+        export_data['monitor_summary'] = {
+            'total_records': len(monitor_records),
+            'abnormal_count': sum(1 for m in monitor_records if not m.is_normal),
+            'avg_latency_ms': sum(m.market_data_latency_ms for m in monitor_records) / len(monitor_records) if monitor_records else 0,
+            'max_latency_ms': max((m.market_data_latency_ms for m in monitor_records), default=0),
+            'avg_order_failure_rate': sum(m.order_failure_rate for m in monitor_records) / len(monitor_records) if monitor_records else 0,
+            'latest_10_records': [
+                {
+                    'monitor_time': m.monitor_time.isoformat(),
+                    'market_data_latency_ms': m.market_data_latency_ms,
+                    'order_failure_rate': m.order_failure_rate,
+                    'trade_abnormal_rate': m.trade_abnormal_rate,
+                    'fund_freeze_error_rate': m.fund_freeze_error_rate,
+                    'is_normal': m.is_normal,
+                    'alerts': m.alerts
+                }
+                for m in monitor_records[-10:]
+            ]
+        }
+
+        rollbacks = db.query(RollbackRecord).filter(RollbackRecord.release_id == release_id).order_by(RollbackRecord.id.desc()).all()
+        export_data['rollback_records'] = [
+            {
+                'id': r.id,
+                'trigger_reason': r.trigger_reason,
+                'trigger_alert': r.trigger_alert,
+                'rollback_start_time': r.rollback_start_time.isoformat() if r.rollback_start_time else None,
+                'rollback_end_time': r.rollback_end_time.isoformat() if r.rollback_end_time else None,
+                'rollback_status': r.rollback_status,
+                'previous_version': r.previous_version,
+                'affected_investors_count': r.affected_investors_count,
+                'affected_trades_count': r.affected_trades_count,
+                'root_cause': r.root_cause,
+                'regulatory_explanation': r.regulatory_explanation,
+                'rollback_report_path': r.rollback_report_path,
+                'notifications_sent': r.notifications_sent
+            }
+            for r in rollbacks
+        ]
+
+        timeline = _build_release_timeline(release_id)
+        export_data['timeline'] = [
+            {
+                'time': t['time'].isoformat(),
+                'label': t['label'],
+                'operation_type': t['operation_type'],
+                'operator': t['operator'],
+                'description': t['description']
+            }
+            for t in timeline
+        ]
+
+        all_audit = db.query(AuditLog).order_by(AuditLog.operation_time).all()
+        release_audit = []
+        for log in all_audit:
+            d = log.details or {}
+            if isinstance(d, dict) and d.get('release_id') == release_id:
+                release_audit.append({
+                    'operation_id': log.operation_id,
+                    'operation_type': log.operation_type,
+                    'operator': log.operator,
+                    'operation_time': log.operation_time.isoformat(),
+                    'details': log.details
+                })
+        export_data['audit_log_summary'] = {
+            'total_operations': len(release_audit),
+            'records': release_audit
+        }
+
+        if export_format == 'json':
+            content = json.dumps(export_data, ensure_ascii=False, indent=2)
+            if not output:
+                output = os.path.join('reports', f"release_export_{release_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+        else:
+            md_lines = []
+            bi = export_data['basic_info']
+            md_lines.append(f"# 发布申请导出报告 - {bi['version']}")
+            md_lines.append("")
+            md_lines.append(f"**导出时间**: {export_data['export_info']['export_time']}")
+            md_lines.append(f"**导出人**: {export_data['export_info']['exported_by']}")
+            md_lines.append("")
+            md_lines.append("## 1. 基本信息")
+            md_lines.append("")
+            md_lines.append(f"| 字段 | 值 |")
+            md_lines.append(f"|------|-----|")
+            md_lines.append(f"| 发布ID | {bi['id']} |")
+            md_lines.append(f"| 申请编号 | {bi['request_id']} |")
+            md_lines.append(f"| 版本 | {bi['version']} |")
+            md_lines.append(f"| 上一版本 | {bi['previous_version'] or '-'} |")
+            md_lines.append(f"| 当前运行版本 | {bi['current_running_version'] or '-'} |")
+            md_lines.append(f"| 标题 | {bi['title']} |")
+            md_lines.append(f"| 风险级别 | {bi['risk_level']} |")
+            md_lines.append(f"| 状态 | {bi['status']} |")
+            md_lines.append(f"| 提交人 | {bi['submitter']} |")
+            md_lines.append(f"| 提交时间 | {bi['submit_time'] or '-'} |")
+            md_lines.append(f"| 涉及营业部 | {', '.join(bi['departments'] or [])} |")
+            md_lines.append(f"| 涉及品种 | {', '.join(bi['trade_types'] or [])} |")
+            md_lines.append("")
+
+            md_lines.append("## 2. 前置检查")
+            md_lines.append("")
+            if export_data['pre_checks']:
+                md_lines.append("| 检查项 | 检查值 | 阈值 | 结果 |")
+                md_lines.append("|--------|--------|------|------|")
+                for p in export_data['pre_checks']:
+                    status = "✅ 通过" if p['passed'] else "❌ 失败"
+                    md_lines.append(f"| {p['check_name']} | {p['check_value']} | {p['threshold']} | {status} |")
+            else:
+                md_lines.append("暂无检查记录")
+            md_lines.append("")
+
+            md_lines.append("## 3. 审批记录")
+            md_lines.append("")
+            if export_data['approvals']:
+                md_lines.append("| 步骤 | 角色 | 审批人 | 状态 | 审批时间 | 意见 |")
+                md_lines.append("|------|------|--------|------|----------|------|")
+                for a in export_data['approvals']:
+                    md_lines.append(f"| {a['step_number']} | {a['role']} | {a['approver']} | {a['status']} | {a['approval_time'] or '-'} | {a['comment'] or '-'} |")
+            else:
+                md_lines.append("暂无审批记录")
+            md_lines.append("")
+
+            md_lines.append("## 4. 灰度发布批次")
+            md_lines.append("")
+            if export_data['gray_release_steps']:
+                md_lines.append("| 批次 | 比例 | 状态 | 开始时间 | 结束时间 | 失败营业部 |")
+                md_lines.append("|------|------|------|----------|----------|------------|")
+                for g in export_data['gray_release_steps']:
+                    failed = ', '.join(g.get('failed_departments') or []) if g.get('failed_departments') else '-'
+                    md_lines.append(f"| {g['step_number']} | {g['percentage']*100:.0f}% | {g['status']} | {g['start_time'] or '-'} | {g['end_time'] or '-'} | {failed} |")
+            else:
+                md_lines.append("暂无发布批次")
+            md_lines.append("")
+
+            ms = export_data['monitor_summary']
+            md_lines.append("## 5. 监控指标摘要")
+            md_lines.append("")
+            md_lines.append(f"- 监控记录总数: **{ms['total_records']}** 条")
+            md_lines.append(f"- 异常记录数: **{ms['abnormal_count']}** 条")
+            md_lines.append(f"- 平均行情延迟: **{ms['avg_latency_ms']:.2f}ms**")
+            md_lines.append(f"- 最大行情延迟: **{ms['max_latency_ms']:.2f}ms**")
+            md_lines.append(f"- 平均委托失败率: **{ms['avg_order_failure_rate']*100:.4f}%**")
+            md_lines.append("")
+
+            md_lines.append("## 6. 回滚记录")
+            md_lines.append("")
+            if export_data['rollback_records']:
+                for r in export_data['rollback_records']:
+                    md_lines.append(f"### 回滚 #{r['id']}")
+                    md_lines.append("")
+                    md_lines.append(f"- 触发原因: {r['trigger_reason']}")
+                    md_lines.append(f"- 状态: {r['rollback_status']}")
+                    md_lines.append(f"- 开始时间: {r['rollback_start_time']}")
+                    md_lines.append(f"- 结束时间: {r['rollback_end_time']}")
+                    md_lines.append(f"- 恢复版本: {r['previous_version']}")
+                    md_lines.append(f"- 影响投资者: {r['affected_investors_count']} 人")
+                    md_lines.append(f"- 影响交易: {r['affected_trades_count']} 笔")
+                    md_lines.append(f"- 根因分析: {r['root_cause']}")
+                    md_lines.append(f"- 监管说明: {r['regulatory_explanation']}")
+                    md_lines.append(f"- 回滚报告: `{r['rollback_report_path']}`")
+                    md_lines.append("")
+            else:
+                md_lines.append("暂无回滚记录")
+                md_lines.append("")
+
+            md_lines.append("## 7. 发布时间线")
+            md_lines.append("")
+            if export_data['timeline']:
+                for t in export_data['timeline']:
+                    md_lines.append(f"- **{t['time']}** - {t['label']} (操作人: {t['operator']})")
+                    if t['description']:
+                        md_lines.append(f"  - {t['description']}")
+            else:
+                md_lines.append("暂无时间线记录")
+            md_lines.append("")
+
+            als = export_data['audit_log_summary']
+            md_lines.append("## 8. 审计日志摘要")
+            md_lines.append("")
+            md_lines.append(f"共 {als['total_operations']} 条操作记录")
+            md_lines.append("")
+            md_lines.append("| 操作类型 | 操作人 | 操作时间 |")
+            md_lines.append("|----------|--------|----------|")
+            for a in als['records']:
+                md_lines.append(f"| {a['operation_type']} | {a['operator']} | {a['operation_time']} |")
+            md_lines.append("")
+
+            content = "\n".join(md_lines)
+            if not output:
+                output = os.path.join('reports', f"release_export_{release_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md")
+
+        os.makedirs(os.path.dirname(output) if os.path.dirname(output) else '.', exist_ok=True)
+        with open(output, 'w', encoding='utf-8') as f:
+            f.write(content)
+
+        audit_logger.log(
+            'release_export',
+            operator,
+            {
+                'release_id': release_id,
+                'format': export_format,
+                'output_path': output
+            }
+        )
+
+        click.echo(f"\n✅ 导出成功")
+        click.echo(f"   文件路径: {output}")
+        click.echo(f"   文件大小: {os.path.getsize(output):,} 字节")
+
+    finally:
+        db.close()
+
+
+@release.command('retry-step')
+@click.argument('release_id', type=int)
+@click.argument('step_number', type=int)
+@click.option('--operator', default='admin', help='操作人')
+def retry_step(release_id: int, step_number: int, operator: str):
+    """重试失败的发布批次"""
+    click.echo(f"🔁 重试发布批次: release_id={release_id}, step={step_number}")
+
+    try:
+        result = gray_release_manager.retry_failed_step(release_id, step_number, operator)
+
+        if result['success']:
+            click.echo(f"\n✅ 第{step_number}步重试成功")
+            click.echo(f"   发布整体状态: {result['release_status']}")
+        else:
+            click.echo(f"\n❌ 第{step_number}步重试仍失败")
+            click.echo(f"   发布整体状态: {result['release_status']}")
+    except Exception as e:
+        click.echo(f"❌ 重试失败: {e}")
+
+
+@release.command('skip-step')
+@click.argument('release_id', type=int)
+@click.argument('step_number', type=int)
+@click.option('--reason', required=True, help='跳过原因')
+@click.option('--operator', default='admin', help='操作人')
+def skip_step(release_id: int, step_number: int, reason: str, operator: str):
+    """人工跳过失败批次（需填写原因）"""
+    click.echo(f"⏭️  人工跳过发布批次: release_id={release_id}, step={step_number}")
+    click.echo(f"   原因: {reason}")
+
+    if click.confirm('确定要人工跳过该批次吗？此操作将记录审计日志', abort=True):
+        try:
+            result = gray_release_manager.skip_failed_step(release_id, step_number, reason, operator)
+            click.echo(f"\n✅ 第{step_number}步已人工跳过")
+            click.echo(f"   发布整体状态: {result['release_status']}")
+        except Exception as e:
+            click.echo(f"❌ 跳过操作失败: {e}")
+
+
 @release.command('rollback')
 @click.argument('release_id', type=int)
 @click.option('--reason', required=True, help='回滚原因')

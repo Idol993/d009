@@ -1,0 +1,24 @@
+﻿Usage: main.py release [OPTIONS] COMMAND [ARGS]...
+
+  发布申请管理
+
+Options:
+  --help  Show this message and exit.
+
+Commands:
+  approve        执行审批
+  approve-flow   创建审批流程
+  auto-approve   自动完成所有审批（演示用）
+  create         创建发布申请
+  export         导出发布全链路信息（监管追溯用）
+  full-process   完整流程演示（测试用）
+  gray-plan      创建灰度发布计划
+  list           查看发布申请列表
+  precheck       执行前置条件检查
+  push-step      执行某一步发布
+  retry-step     重试失败的发布批次
+  rollback       手动触发回滚
+  skip-step      人工跳过失败批次（需填写原因）
+  start-monitor  启动实时监控
+  status         查看发布详情
+  stop-monitor   停止实时监控

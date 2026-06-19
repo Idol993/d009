@@ -1,0 +1,14 @@
+﻿python : Traceback (most recent call last):
+所在位置 行:1 字符: 164
++ ... rce -ErrorAction SilentlyContinue ; python test_fixes.py 2>&1 | Out-F ...
++                                         ~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Traceback (most recent call last) 
+   ::String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+  File "E:\work\d009\test_fixes.py", line 17, in <module>
+    from gray_release import gray_release_manager
+  File "E:\work\d009\gray_release.py", line 426
+    except Exception as e:
+    ^^^^^^
+SyntaxError: invalid syntax

@@ -232,6 +232,7 @@ class GrayReleaseManager:
                 'percentage': step.percentage,
                 'departments': step.departments,
                 'success': push_result.get('success', False),
+                'release_failed': not push_result.get('success', False),
                 'details': push_result
             }
 
@@ -239,6 +240,200 @@ class GrayReleaseManager:
             db.rollback()
             audit_logger.log(
                 'gray_release_step_error',
+                operator,
+                {'release_id': release_id, 'step_number': step_number, 'error': str(e)}
+            )
+            raise
+        finally:
+            db.close()
+
+    def retry_failed_step(self, release_id: int, step_number: int, operator: str) -> Dict:
+        """重试失败的发布批次"""
+        db: Session = get_session()
+        try:
+            release = db.query(ReleaseRequest).filter(ReleaseRequest.id == release_id).first()
+            if not release:
+                raise ValueError(f"发布申请 {release_id} 不存在")
+
+            step = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.step_number == step_number
+            ).first()
+            if not step:
+                raise ValueError(f"第 {step_number} 步不存在")
+            if step.status not in ['失败', '已取消']:
+                raise ValueError(f"第 {step_number} 步状态为 {step.status}，无需重试")
+
+            step.status = '重试中'
+            step.start_time = datetime.now()
+            db.commit()
+
+            push_result = self._push_release_to_departments(
+                step.departments, step.percentage, step_number
+            )
+
+            step.end_time = datetime.now()
+            step.monitor_result = push_result
+
+            if push_result.get('success', False):
+                step.status = '已完成'
+                step.failed_departments = None
+            else:
+                step.status = '失败'
+                failed_depts = [
+                    d['department'] for d in push_result.get('deployment_logs', [])
+                    if d.get('status') != 'success'
+                ]
+                step.failed_departments = failed_depts if failed_depts else step.departments
+
+            total_steps = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id
+            ).count()
+
+            all_completed = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.status == '已完成'
+            ).count() == total_steps
+
+            has_failed = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.status == '失败'
+            ).count() > 0
+
+            if push_result.get('success', False):
+                if all_completed:
+                    release.status = ReleaseStatus.RELEASED.value
+                    release.actual_release_end_time = datetime.now()
+                elif release.status == ReleaseStatus.RELEASE_FAILED.value:
+                    remaining = [s for s in db.query(GrayReleaseStep).filter_by(release_id=release_id).all()
+                                 if s.status == '已取消']
+                    if not remaining and not has_failed:
+                        release.status = ReleaseStatus.GRAY_RELEASING.value
+                    elif has_failed:
+                        pass
+                    else:
+                        release.status = ReleaseStatus.GRAY_RELEASING.value
+            else:
+                release.status = ReleaseStatus.RELEASE_FAILED.value
+
+            db.commit()
+
+            audit_logger.log(
+                'gray_release_retry',
+                operator,
+                {
+                    'release_id': release_id,
+                    'step_number': step_number,
+                    'success': push_result.get('success', False),
+                    'release_status_after': release.status,
+                    'failed_departments_after': step.failed_departments if not push_result.get('success', False) else None
+                }
+            )
+
+            return {
+                'step_number': step_number,
+                'success': push_result.get('success', False),
+                'release_status': release.status,
+                'details': push_result
+            }
+
+        except Exception as e:
+            db.rollback()
+            audit_logger.log(
+                'gray_release_retry_error',
+                operator,
+                {'release_id': release_id, 'step_number': step_number, 'error': str(e)}
+            )
+            raise
+        finally:
+            db.close()
+
+    def skip_failed_step(self, release_id: int, step_number: int, reason: str, operator: str) -> Dict:
+        """人工跳过失败批次（需填写原因）"""
+        db: Session = get_session()
+        try:
+            release = db.query(ReleaseRequest).filter(ReleaseRequest.id == release_id).first()
+            if not release:
+                raise ValueError(f"发布申请 {release_id} 不存在")
+
+            step = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.step_number == step_number
+            ).first()
+            if not step:
+                raise ValueError(f"第 {step_number} 步不存在")
+            if step.status not in ['失败', '已取消']:
+                raise ValueError(f"第 {step_number} 步状态为 {step.status}，无法跳过")
+
+            step.status = '人工跳过'
+            if step.monitor_result and isinstance(step.monitor_result, dict):
+                step.monitor_result['skip_reason'] = reason
+                step.monitor_result['skipped_by'] = operator
+            else:
+                step.monitor_result = {'skip_reason': reason, 'skipped_by': operator}
+
+            total_steps = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id
+            ).count()
+
+            active_steps = [s for s in db.query(GrayReleaseStep).filter_by(release_id=release_id).all()
+                            if s.status not in ['人工跳过', '已取消', '失败']]
+            all_done = len(active_steps) + db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.status.in_(['人工跳过', '已取消'])
+            ).count() >= total_steps or True
+
+            completed_count = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.status == '已完成'
+            ).count()
+            skipped_count = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.status == '人工跳过'
+            ).count()
+
+            has_failed = db.query(GrayReleaseStep).filter(
+                GrayReleaseStep.release_id == release_id,
+                GrayReleaseStep.status == '失败'
+            ).count() > 0
+
+            if has_failed:
+                release.status = ReleaseStatus.RELEASE_FAILED.value
+            elif completed_count + skipped_count >= total_steps:
+                if completed_count > 0:
+                    release.status = ReleaseStatus.RELEASED.value
+                    release.actual_release_end_time = datetime.now()
+                else:
+                    release.status = ReleaseStatus.RELEASE_FAILED.value
+            else:
+                release.status = ReleaseStatus.GRAY_RELEASING.value
+
+            db.commit()
+
+            audit_logger.log(
+                'gray_release_skip',
+                operator,
+                {
+                    'release_id': release_id,
+                    'step_number': step_number,
+                    'reason': reason,
+                    'release_status_after': release.status,
+                    'completed_count': completed_count,
+                    'skipped_count': skipped_count
+                }
+            )
+
+            return {
+                'step_number': step_number,
+                'skipped': True,
+                'reason': reason,
+                'release_status': release.status
+            }
+
+        except Exception as e:
+            db.rollback()
+            audit_logger.log(
+                'gray_release_skip_error',
                 operator,
                 {'release_id': release_id, 'step_number': step_number, 'error': str(e)}
             )
