@@ -22,6 +22,18 @@ class ReleaseStep:
 class GrayReleaseManager:
     def __init__(self):
         self.departments = DEPARTMENTS
+        self._force_step_results = {}
+        self._force_all_success = None
+
+    def set_force_all_success(self, success: bool = None):
+        self._force_all_success = success
+
+    def set_force_step_result(self, step_number: int, success: bool):
+        self._force_step_results[step_number] = success
+
+    def clear_mock_config(self):
+        self._force_step_results.clear()
+        self._force_all_success = None
 
     def _select_departments_for_step(self, all_departments: List[str],
                                      percentage: float,
@@ -146,7 +158,7 @@ class GrayReleaseManager:
             db.commit()
 
             push_result = self._push_release_to_departments(
-                step.departments, step.percentage
+                step.departments, step.percentage, step_number
             )
 
             step.end_time = datetime.now()
@@ -234,10 +246,17 @@ class GrayReleaseManager:
         finally:
             db.close()
 
-    def _push_release_to_departments(self, departments: List[str], percentage: float) -> Dict:
-        time.sleep(random.uniform(0.5, 2.0))
+    def _push_release_to_departments(self, departments: List[str], percentage: float,
+                                     step_number: int = None) -> Dict:
+        time.sleep(random.uniform(0.1, 0.5))
 
-        success = random.choice([True, True, True, True, False])
+        forced = None
+        if step_number is not None and step_number in self._force_step_results:
+            forced = self._force_step_results[step_number]
+        elif self._force_all_success is not None:
+            forced = self._force_all_success
+
+        success = forced if forced is not None else random.choice([True, True, True, True, False])
         return {
             'success': success,
             'push_time_seconds': round(random.uniform(10, 60), 2),
@@ -267,6 +286,7 @@ class GrayReleaseManager:
             ).order_by(GrayReleaseStep.step_number).all()
 
             completed_steps = [s for s in steps if s.status == '已完成']
+            failed_steps = [s for s in steps if s.status == '失败']
             current_percentage = max([s.percentage for s in completed_steps]) if completed_steps else 0
 
             return {
@@ -277,12 +297,14 @@ class GrayReleaseManager:
                 'current_percentage': current_percentage * 100,
                 'total_steps': len(steps),
                 'completed_steps': len(completed_steps),
+                'failed_steps': len(failed_steps),
                 'steps': [
                     {
                         'step_number': s.step_number,
                         'percentage': s.percentage * 100,
                         'departments': s.departments,
                         'status': s.status,
+                        'failed_departments': s.failed_departments if s.status == '失败' else None,
                         'start_time': s.start_time.isoformat() if s.start_time else None,
                         'end_time': s.end_time.isoformat() if s.end_time else None
                     }

@@ -28,6 +28,8 @@ class PreConditionChecker:
             ('settlement', '清算交收一致性', self._check_settlement_consistency, THRESHOLDS['settlement_consistency']),
             ('dr_availability', '灾备系统可用性', self._check_dr_availability, THRESHOLDS['dr_availability']),
         ]
+        self._force_values = None
+        self._force_pass_all = False
 
     def _check_market_data_real_time_rate(self) -> Tuple[float, Dict]:
         value = round(random.uniform(99.5, 100.0), 3)
@@ -94,6 +96,12 @@ class PreConditionChecker:
         }
         return value, details
 
+    def set_force_pass_all(self, enable: bool):
+        self._force_pass_all = enable
+
+    def set_force_values(self, values: Dict[str, float] = None):
+        self._force_values = values
+
     def run_pre_checks(self, release_id: int, operator: str) -> Tuple[bool, List[CheckResult]]:
         db: Session = get_session()
         try:
@@ -112,6 +120,12 @@ class PreConditionChecker:
 
             for check_type, check_name, check_func, threshold in self.checks:
                 check_value, details = check_func()
+                if self._force_pass_all:
+                    check_value = threshold + 0.05
+                    details['mock_pass_mode'] = True
+                if self._force_values and check_type in self._force_values:
+                    check_value = self._force_values[check_type]
+                    details['mock_custom_value'] = True
                 passed = check_value >= threshold
                 if not passed:
                     all_passed = False

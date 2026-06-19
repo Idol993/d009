@@ -1,0 +1,3 @@
+Version: v2.5.1272
+Backup time: 2026-06-19T09:07:54.897478
+Backup reason: rollback preparation

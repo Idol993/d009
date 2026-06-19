@@ -29,9 +29,12 @@ class AuditLogger:
     def _load_last_hash(self):
         db: Session = get_session()
         try:
-            last_log = db.query(AuditLog).order_by(AuditLog.id.desc()).first()
-            if last_log:
-                self._last_hash = last_log.current_hash
+            try:
+                last_log = db.query(AuditLog).order_by(AuditLog.id.desc()).first()
+                if last_log:
+                    self._last_hash = last_log.current_hash
+            except Exception:
+                self._last_hash = None
         finally:
             db.close()
 
@@ -106,56 +109,77 @@ class AuditLogger:
             if not logs:
                 return {'valid': True, 'message': '没有审计日志记录'}
 
-            previous_hash = None
+            expected_previous_hash = None
             invalid_records = []
+            chain_break_ids = []
 
             for idx, log in enumerate(logs):
-                if log.previous_hash != previous_hash:
+                record_has_error = False
+
+                if log.previous_hash != expected_previous_hash:
                     invalid_records.append({
                         'id': log.id,
                         'operation_id': log.operation_id,
-                        'error': '前序哈希不匹配',
-                        'expected': previous_hash,
+                        'operation_type': log.operation_type,
+                        'error': '哈希链断裂（前序哈希不匹配）',
+                        'expected': expected_previous_hash,
                         'actual': log.previous_hash
                     })
-                    continue
+                    record_has_error = True
+                    chain_break_ids.append(log.id)
 
-                recalculated_hash = self._calculate_hash(
-                    log.operation_id,
-                    log.operation_type,
-                    log.operator,
-                    log.operation_time,
-                    log.details
-                )
+                content_to_hash = f"{log.operation_id}|{log.operation_type}|{log.operator}|{log.operation_time.isoformat()}|{json.dumps(log.details, sort_keys=True)}"
+                if log.previous_hash:
+                    content_to_hash = f"{log.previous_hash}|{content_to_hash}"
+                recalculated_hash = hashlib.sha256(content_to_hash.encode('utf-8')).hexdigest()
 
                 if recalculated_hash != log.current_hash:
-                    invalid_records.append({
-                        'id': log.id,
-                        'operation_id': log.operation_id,
-                        'error': '当前哈希不匹配',
-                        'expected': recalculated_hash,
-                        'actual': log.current_hash
-                    })
-                    continue
+                    existing_error = next((r for r in invalid_records if r['id'] == log.id), None)
+                    if existing_error:
+                        existing_error['error'] = existing_error['error'] + '；内容哈希不匹配（记录被篡改）'
+                        existing_error['content_expected'] = recalculated_hash
+                        existing_error['content_actual'] = log.current_hash
+                    else:
+                        invalid_records.append({
+                            'id': log.id,
+                            'operation_id': log.operation_id,
+                            'operation_type': log.operation_type,
+                            'error': '内容哈希不匹配（记录被篡改）',
+                            'content_expected': recalculated_hash,
+                            'content_actual': log.current_hash
+                        })
+                    record_has_error = True
 
                 expected_signature = self._sign(log.current_hash)
                 if expected_signature != log.signature:
-                    invalid_records.append({
-                        'id': log.id,
-                        'operation_id': log.operation_id,
-                        'error': '签名验证失败',
-                        'expected': expected_signature,
-                        'actual': log.signature
-                    })
-                    continue
+                    existing_error = next((r for r in invalid_records if r['id'] == log.id), None)
+                    if existing_error:
+                        existing_error['error'] = existing_error['error'] + '；数字签名无效'
+                        existing_error['sig_expected'] = expected_signature
+                        existing_error['sig_actual'] = log.signature
+                    else:
+                        invalid_records.append({
+                            'id': log.id,
+                            'operation_id': log.operation_id,
+                            'operation_type': log.operation_type,
+                            'error': '数字签名无效',
+                            'sig_expected': expected_signature,
+                            'sig_actual': log.signature
+                        })
+                    record_has_error = True
 
-                previous_hash = log.current_hash
+                expected_previous_hash = log.current_hash
 
             return {
                 'valid': len(invalid_records) == 0,
                 'total_records': len(logs),
                 'invalid_records': invalid_records,
-                'message': '审计日志完整性验证通过' if len(invalid_records) == 0 else f'发现 {len(invalid_records)} 条异常记录'
+                'chain_break_count': len(chain_break_ids),
+                'tampered_count': len([r for r in invalid_records if '篡改' in r['error'] or '签名无效' in r['error']]),
+                'message': '审计日志完整性验证通过，所有记录哈希链和数字签名均有效'
+                           if len(invalid_records) == 0 else
+                           f'发现 {len(invalid_records)} 条异常记录（含 {len(chain_break_ids)} 条链断裂, '
+                           f'{len([r for r in invalid_records if "篡改" in r["error"] or "签名无效" in r["error"]])} 条被篡改/签名异常）'
             }
         finally:
             db.close()

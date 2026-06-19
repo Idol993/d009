@@ -28,6 +28,10 @@ class RollbackResult:
 class RollbackManager:
     def __init__(self):
         self.notification_methods = ['email', 'sms', 'system_alert']
+        self._force_restore_success = True
+
+    def set_force_restore_success(self, success: bool):
+        self._force_restore_success = success
 
     def _analyze_root_cause(self, release_id: int, trigger_alert: Dict) -> str:
         alert_messages = trigger_alert.get('alerts', [])
@@ -128,7 +132,7 @@ class RollbackManager:
         return backup_path
 
     def _restore_previous_version(self, previous_version: str) -> bool:
-        time.sleep(random.uniform(2, 5))
+        time.sleep(random.uniform(0.2, 0.8))
 
         restore_path = os.path.join(BACKUP_DIR, f"restore_{previous_version}_{datetime.now().strftime('%Y%m%d_%H%M%S')}")
         os.makedirs(restore_path, exist_ok=True)
@@ -137,6 +141,9 @@ class RollbackManager:
             f.write(f"Restored version: {previous_version}\n")
             f.write(f"Restore time: {datetime.now().isoformat()}\n")
             f.write(f"Status: success\n")
+
+        if self._force_restore_success is not None:
+            return self._force_restore_success
 
         return random.choice([True, True, True, True, True, False])
 
@@ -293,6 +300,7 @@ class RollbackManager:
             rollback_record.rollback_end_time = datetime.now()
             rollback_record.rollback_status = '已完成'
             release.status = ReleaseStatus.ROLLBACK_COMPLETED.value
+            release.current_running_version = rollback_record.previous_version
 
             rollback_time = time.time() - start_time
             rollback_id = rollback_record.id
@@ -307,11 +315,33 @@ class RollbackManager:
                     'rollback_time_seconds': rollback_time,
                     'affected_investors': affected_investors,
                     'affected_trades': affected_trades,
-                    'report_path': report_path
+                    'report_path': report_path,
+                    'restored_version': rollback_record.previous_version
                 }
             )
 
-            return db.query(RollbackRecord).filter(RollbackRecord.id == rollback_id).first()
+            result_record = db.query(RollbackRecord).filter(RollbackRecord.id == rollback_id).first()
+
+            try:
+                from monitor import monitor
+                monitor.start_monitoring(release_id, 'system')
+                audit_logger.log(
+                    'rollback_monitor_restart',
+                    'system',
+                    {
+                        'release_id': release_id,
+                        'restored_version': rollback_record.previous_version,
+                        'message': '回滚完成后监控已自动重启'
+                    }
+                )
+            except Exception as monitor_e:
+                audit_logger.log(
+                    'rollback_monitor_restart_error',
+                    'system',
+                    {'release_id': release_id, 'error': str(monitor_e)}
+                )
+
+            return result_record
 
         except Exception as e:
             db.rollback()

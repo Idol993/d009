@@ -197,7 +197,9 @@ class RealTimeMonitor:
 
             if release.status not in [ReleaseStatus.RELEASED.value,
                                        ReleaseStatus.GRAY_RELEASING.value,
-                                       ReleaseStatus.MONITORING.value]:
+                                       ReleaseStatus.MONITORING.value,
+                                       ReleaseStatus.ROLLBACK_COMPLETED.value,
+                                       ReleaseStatus.RELEASE_FAILED.value]:
                 raise ValueError(f"发布申请状态不适合监控: {release.status}")
 
             release.status = ReleaseStatus.MONITORING.value

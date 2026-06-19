@@ -200,6 +200,7 @@ class ReleaseRequest(Base):
 
     actual_release_start_time = Column(DateTime)
     actual_release_end_time = Column(DateTime)
+    current_running_version = Column(String(50))
     created_at = Column(DateTime, default=datetime.now)
     updated_at = Column(DateTime, default=datetime.now, onupdate=datetime.now)
 

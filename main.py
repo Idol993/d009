@@ -12,7 +12,7 @@ import click
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from models import init_db, get_session, ReleaseRequest, ReleaseStatus
+from models import init_db, get_session, ReleaseRequest, ReleaseStatus, AuditLog
 from config import (
     DEPARTMENTS, TRADE_TYPES, WEEKLY_REPORT_SCHEDULE_DAY,
     WEEKLY_REPORT_SCHEDULE_HOUR, WEEKLY_REPORT_SCHEDULE_MINUTE
@@ -344,6 +344,138 @@ def stop_monitor(release_id: int, operator: str):
         click.echo("ℹ️  监控未在运行")
 
 
+def _build_release_timeline(release_id: int) -> List[Dict]:
+    """构建发布完整时间线（从审计日志和结构化数据整合）"""
+    db = get_session()
+    timeline = []
+    try:
+        release = db.query(ReleaseRequest).filter(ReleaseRequest.id == release_id).first()
+        if not release:
+            return []
+
+        type_icons = {
+            'release_create': '📝',
+            'pre_check_start': '🔍',
+            'pre_check_complete': '✅',
+            'approval_flow_created': '📋',
+            'approval_complete': '✅',
+            'approval_rejected': '❌',
+            'gray_release_plan_created': '🎯',
+            'gray_release_step_start': '🚀',
+            'gray_release_step_complete': '✅',
+            'monitor_start': '👁️',
+            'monitor_stop': '⏹️',
+            'monitor_alert': '⚠️',
+            'rollback_trigger': '🔄',
+            'rollback_complete': '✅',
+            'rollback_monitor_restart': '👁️',
+            'gray_release_retry': '🔁',
+            'gray_release_skip': '⏭️',
+        }
+
+        type_labels = {
+            'release_create': '创建申请',
+            'pre_check_start': '前置检查开始',
+            'pre_check_complete': '前置检查完成',
+            'approval_flow_created': '审批流程创建',
+            'approval_complete': '审批通过',
+            'approval_rejected': '审批拒绝',
+            'gray_release_plan_created': '灰度计划创建',
+            'gray_release_step_start': '灰度批次开始',
+            'gray_release_step_complete': '灰度批次完成',
+            'monitor_start': '监控启动',
+            'monitor_stop': '监控停止',
+            'monitor_alert': '监控告警',
+            'rollback_trigger': '触发回滚',
+            'rollback_complete': '回滚完成',
+            'rollback_monitor_restart': '监控重启（回滚后）',
+            'gray_release_retry': '重试失败批次',
+            'gray_release_skip': '人工跳过批次',
+        }
+
+        all_logs = db.query(AuditLog).order_by(AuditLog.operation_time.asc()).all()
+        for log in all_logs:
+            details = log.details or {}
+            is_related = False
+            if isinstance(details, dict) and details.get('release_id') == release_id:
+                is_related = True
+            elif log.operation_type == 'release_create' and isinstance(details, dict) and details.get('id') == release_id:
+                is_related = True
+
+            if not is_related:
+                continue
+
+            icon = type_icons.get(log.operation_type, '📌')
+            label = type_labels.get(log.operation_type, log.operation_type)
+            desc_parts = []
+
+            if log.operation_type == 'release_create':
+                desc_parts.append(f"版本 {details.get('version', '')}")
+                desc_parts.append(f"提交人 {details.get('submitter', '')}")
+            elif log.operation_type == 'pre_check_complete':
+                passed = details.get('all_passed', None)
+                if passed is True:
+                    desc_parts.append('全部通过')
+                elif passed is False:
+                    desc_parts.append('存在未通过项')
+                else:
+                    desc_parts.append('已完成')
+            elif log.operation_type == 'approval_complete':
+                desc_parts.append(f"第{details.get('step_number', '?')}步")
+                desc_parts.append(f"{details.get('role', '')} - {details.get('approver', '')}")
+                if details.get('comment'):
+                    desc_parts.append(f"意见: {details['comment']}")
+            elif log.operation_type == 'approval_flow_created':
+                desc_parts.append(f"风险级别: {details.get('risk_level', '')}")
+                desc_parts.append(f"共 {details.get('total_steps', '')} 步")
+            elif log.operation_type == 'gray_release_step_complete':
+                step = details.get('step_number', '?')
+                success = details.get('success', None)
+                release_failed = details.get('release_failed', False)
+                desc_parts.append(f"第{step}批")
+                if success is True:
+                    desc_parts.append('成功')
+                elif success is False:
+                    desc_parts.append('失败')
+                if release_failed:
+                    desc_parts.append('发布整体失败')
+                if details.get('remaining_steps_cancelled'):
+                    desc_parts.append(f"剩余{details['remaining_steps_cancelled']}批取消")
+            elif log.operation_type == 'rollback_trigger':
+                desc_parts.append(f"原因: {details.get('trigger_reason', '')}")
+            elif log.operation_type == 'rollback_complete':
+                desc_parts.append(f"恢复版本: {details.get('restored_version', '')}")
+                desc_parts.append(f"影响 {details.get('affected_investors', 0)} 名投资者")
+            elif log.operation_type == 'monitor_start':
+                desc_parts.append(f"由 {details.get('operator', 'system')} 启动")
+            elif log.operation_type == 'monitor_stop':
+                desc_parts.append(f"由 {details.get('operator', 'system')} 停止")
+            elif log.operation_type == 'rollback_monitor_restart':
+                desc_parts.append(details.get('message', ''))
+            elif log.operation_type == 'gray_release_retry':
+                desc_parts.append(f"第{details.get('step_number', '?')}批")
+                desc_parts.append(f"操作人: {details.get('operator', '')}")
+            elif log.operation_type == 'gray_release_skip':
+                desc_parts.append(f"第{details.get('step_number', '?')}批")
+                desc_parts.append(f"原因: {details.get('reason', '')}")
+
+            timeline.append({
+                'time': log.operation_time,
+                'icon': icon,
+                'label': label,
+                'operator': log.operator,
+                'description': ' | '.join([p for p in desc_parts if p]),
+                'operation_type': log.operation_type,
+                'details': details
+            })
+
+        timeline.sort(key=lambda x: x['time'])
+    finally:
+        db.close()
+
+    return timeline
+
+
 @release.command('status')
 @click.argument('release_id', type=int)
 def release_status(release_id: int):
@@ -352,6 +484,16 @@ def release_status(release_id: int):
 
     approval_status = approval_manager.get_approval_status(release_id)
     click.echo(f"\n📝 审批状态: {approval_status['status']}")
+    click.echo(f"   风险级别: {approval_status['risk_level']}")
+    db_tmp = get_session()
+    try:
+        rel = db_tmp.query(ReleaseRequest).filter(ReleaseRequest.id == release_id).first()
+        if rel and rel.current_running_version:
+            click.echo(f"   当前运行版本: {rel.current_running_version}")
+        if rel and rel.previous_version:
+            click.echo(f"   上一稳定版本: {rel.previous_version}")
+    finally:
+        db_tmp.close()
     for a in approval_status['approvals']:
         status_icon = "✅" if a['status'] == '已通过' else ("⏳" if a['status'] == '待审批' else "❌")
         click.echo(f"   {status_icon} 第{a['step']}步: {a['role']} - {a['approver']} ({a['status']})")
@@ -360,9 +502,22 @@ def release_status(release_id: int):
         progress = gray_release_manager.get_release_progress(release_id)
         click.echo(f"\n🚀 发布进度: {progress['current_percentage']:.0f}%")
         click.echo(f"   状态: {progress['status']}")
+        if progress.get('failed_steps', 0) > 0:
+            click.echo(f"   ⚠️  失败步骤: {progress['failed_steps']} 个批次")
         for s in progress['steps']:
-            status_icon = "✅" if s['status'] == '已完成' else ("⏳" if s['status'] == '执行中' else "⬜")
+            if s['status'] == '已完成':
+                status_icon = "✅"
+            elif s['status'] == '失败':
+                status_icon = "❌"
+            elif s['status'] == '执行中':
+                status_icon = "⏳"
+            elif s['status'] == '已取消':
+                status_icon = "🚫"
+            else:
+                status_icon = "⬜"
             click.echo(f"   {status_icon} 第{s['step_number']}步: {s['percentage']:.0f}% - {s['status']}")
+            if s.get('failed_departments'):
+                click.echo(f"      ❌ 失败营业部: {', '.join(s['failed_departments'])}")
     except:
         pass
 
@@ -376,6 +531,16 @@ def release_status(release_id: int):
         click.echo(f"   成交异常率: {data['trade_abnormal_rate'] * 100:.4f}%")
         if data['alerts']:
             click.echo(f"   ⚠️  告警: {len(data['alerts'])} 条")
+
+    timeline = _build_release_timeline(release_id)
+    if timeline:
+        click.echo(f"\n🕒 发布时间线（共 {len(timeline)} 个事件，按时间顺序）")
+        for i, evt in enumerate(timeline, 1):
+            time_str = evt['time'].strftime('%m-%d %H:%M:%S')
+            click.echo(f"   {evt['icon']} [{time_str}] {evt['label']}")
+            click.echo(f"      操作人: {evt['operator']}")
+            if evt['description']:
+                click.echo(f"      {evt['description']}")
 
 
 @release.command('rollback')
@@ -560,12 +725,26 @@ def verify_audit():
     click.echo(f"\n✅ 验证完成")
     click.echo(f"   总记录数: {result['total_records']}")
     click.echo(f"   完整性: {'✅ 通过' if result['valid'] else '❌ 失败'}")
+    if result.get('chain_break_count') is not None:
+        click.echo(f"   链断裂记录: {result['chain_break_count']} 条")
+        click.echo(f"   被篡改/签名异常: {result['tampered_count']} 条")
     click.echo(f"   {result['message']}")
 
     if result['invalid_records']:
-        click.echo(f"\n❌ 异常记录:")
+        click.echo(f"\n❌ 异常记录明细:")
         for rec in result['invalid_records']:
-            click.echo(f"   - ID {rec['id']} ({rec['operation_id']}): {rec['error']}")
+            click.echo(f"\n   - ID {rec['id']} ({rec.get('operation_type','')}):")
+            click.echo(f"     operation_id: {rec['operation_id']}")
+            click.echo(f"     错误: {rec['error']}")
+            if rec.get('expected') is not None:
+                click.echo(f"     期望前序哈希: {rec['expected']}")
+                click.echo(f"     实际前序哈希: {rec['actual']}")
+            if rec.get('content_expected') is not None:
+                click.echo(f"     期望内容哈希: {rec['content_expected'][:16]}...")
+                click.echo(f"     实际内容哈希: {rec['content_actual'][:16]}...")
+            if rec.get('sig_expected') is not None:
+                click.echo(f"     期望签名: {rec['sig_expected'][:16]}...")
+                click.echo(f"     实际签名: {rec['sig_actual'][:16]}...")
 
 
 @audit.command('query')
