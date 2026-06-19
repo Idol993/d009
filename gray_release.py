@@ -149,20 +149,61 @@ class GrayReleaseManager:
                 step.departments, step.percentage
             )
 
-            step.status = '已完成'
             step.end_time = datetime.now()
             step.monitor_result = push_result
-            db.commit()
+
+            if push_result.get('success', False):
+                step.status = '已完成'
+            else:
+                step.status = '失败'
+                failed_depts = [
+                    d['department'] for d in push_result.get('deployment_logs', [])
+                    if d.get('status') != 'success'
+                ]
+                step.failed_departments = failed_depts if failed_depts else step.departments
 
             release = db.query(ReleaseRequest).filter(ReleaseRequest.id == release_id).first()
             total_steps = db.query(GrayReleaseStep).filter(
                 GrayReleaseStep.release_id == release_id
             ).count()
 
+            if not push_result.get('success', False):
+                release.status = ReleaseStatus.RELEASE_FAILED.value
+                remaining_steps = db.query(GrayReleaseStep).filter(
+                    GrayReleaseStep.release_id == release_id,
+                    GrayReleaseStep.step_number > step_number,
+                    GrayReleaseStep.status == '待执行'
+                ).all()
+                for rs in remaining_steps:
+                    rs.status = '已取消'
+                db.commit()
+
+                audit_logger.log(
+                    'gray_release_step_complete',
+                    operator,
+                    {
+                        'release_id': release_id,
+                        'step_number': step_number,
+                        'success': False,
+                        'release_status': ReleaseStatus.RELEASE_FAILED.value,
+                        'remaining_steps_cancelled': len(remaining_steps)
+                    }
+                )
+
+                return {
+                    'step_number': step_number,
+                    'percentage': step.percentage,
+                    'departments': step.departments,
+                    'success': False,
+                    'release_failed': True,
+                    'details': push_result
+                }
+
             if step_number == total_steps:
                 release.status = ReleaseStatus.RELEASED.value
                 release.actual_release_end_time = datetime.now()
-                db.commit()
+
+            db.commit()
 
             audit_logger.log(
                 'gray_release_step_complete',

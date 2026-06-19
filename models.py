@@ -74,6 +74,7 @@ class GrayReleaseStep(Base):
     step_number = Column(Integer, nullable=False)
     percentage = Column(Float, nullable=False)
     departments = Column(JSON, nullable=False)
+    failed_departments = Column(JSON)
     status = Column(String(20), default='待执行')
     start_time = Column(DateTime)
     end_time = Column(DateTime)
